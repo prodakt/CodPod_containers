@@ -3,7 +3,7 @@
 # Lekki workflow do podzialu sekwencji: REF-only, nowy Ensembl, dwa FASTA + pelna legenda.
 # Korzysta z NIEZMIENIONYCH funkcji prepare_dataset_v4.1.R.
 # Wspolny rdzen podzialu; opcjonalna charakterystyka zalezy od wybranego wariantu.
-# Dwa FASTA treningowe (PC, NC) oraz jeden wspolny plik predykcyjny.
+# Eksport elastyczny: osiem grup REF; laczenie wedlug export_map.
 # Nie trenuje modeli CP/ML i nie wykonuje predykcji.
 # ============================================================================
 # WYMAGANIA: w sesji sa juz definicje funkcji pomocniczych oraz slowniki
@@ -21,6 +21,7 @@ ref_fasta <- "cdna.fa.bgz"
 ref_gtf <- "genes.gtf.bgz"
 organism <- "Mus musculus"
 assembly <- "GRCm39"
+assembly_accession <- "" # opcjonalny accession, zweryfikuj ze zrodlem
 reference_release <- "Ensembl geneset 2026_04"
 prefix <- "Mus_GRCm39_2026_04"
 ref_id_mode <- "ensembl"
@@ -51,6 +52,19 @@ genome_engine <- "none"
 genome_fasta <- NULL
 calc_kmers <- FALSE
 progress_enabled <- TRUE
+
+
+# Te same nazwy oznaczaja laczenie atomow. Nazwy pos/neg odpowiadaja rolom.
+export_map <- c(
+  CP_train_neg = "CP_train_PC.fa.gz",
+  CP_train_pos = "CP_train_NC.fa.gz",
+  CP_test_neg = "CP_test_PC.fa.gz",
+  CP_test_pos = "CP_test_NC.fa.gz",
+  ML_train_neg = "ML_train_PC.fa.gz",
+  ML_train_pos = "ML_train_NC.fa.gz",
+  ML_test_neg = "ML_test_PC.fa.gz",
+  ML_test_pos = "ML_test_NC.fa.gz"
+)
 
 # Pakiety rdzenia podzialu V4.1 (pelna charakterystyka dodatkowo wymaga ggplot2).
 suppressPackageStartupMessages({
@@ -205,6 +219,7 @@ stopifnot(!anyDuplicated(audit$record_id), !anyDuplicated(L$record_id), !anyDupl
 ij <- match(x$record_id, audit$record_id)
 ik <- match(x$record_id, L$record_id)
 x$organism <- organism; x$assembly <- assembly; x$reference_release <- reference_release
+x$assembly_accession <- assembly_accession
 x$raw_group <- audit$raw_group[ij]
 x$class <- audit$class[ij]             # klasa modelowa; NA dla GTF-only
 x$dedup_reason <- audit$reason[ij]
@@ -218,8 +233,6 @@ x$assigned_cohort[assigned] <- paste(toupper(x$stage[assigned]), x$tt_set[assign
 x$final_cohort <- ifelse(x$keep, x$assigned_cohort, NA_character_)
 x$final_status <- ifelse(!x$has_fasta, "no_fasta",
                    ifelse(x$keep, "kept", ifelse(!is.na(x$drop_reason), x$drop_reason, x$dedup_reason)))
-x$output_file <- ifelse(!x$keep, NA_character_,
-                        ifelse(x$final_cohort=="CP_train", ifelse(x$role=="pos","CP_train_NC.fa.gz","CP_train_PC.fa.gz"), "2CPredict.fa.gz"))
 # Jawne powody QC; dedup_reason pozostaje dokladnie taki, jak zwrocila V4.1.
 x$qc_length_failed <- exclude_length_mismatch & x$length_match %in% FALSE
 x$qc_version_failed <- x$version_match %in% FALSE
@@ -232,26 +245,39 @@ x$tool_id[x$keep] <- paste0(prefix, "_T", sprintf("%09d", seq_len(sum(x$keep))))
 stopifnot(!anyDuplicated(x$record_id), !anyDuplicated(x$tool_id[x$keep]),
           !anyNA(x$final_status), sum(x$keep)==sum(lengths(sets)))
 
-# 07. EKSPORT TRZECH FASTA ------------------------------------------------
-# Polaczenie kohort nie oznacza ich ponownego losowania ani usuniecia etykiet.
-# W pliku 2CPredict kolejno CP_test, ML_train, ML_test; etykiety pozostaja w TSV.
-CP_train <- sets$CP_train
-CPredict <- c(sets$CP_test, sets$ML_train, sets$ML_test)
-all_export_ids <- c(names(CP_train), names(CPredict))
-stopifnot(!anyDuplicated(all_export_ids), setequal(all_export_ids, x$ID[x$keep]))
-names(CP_train) <- x$tool_id[match(names(CP_train), x$ID)]
-names(CPredict) <- x$tool_id[match(names(CPredict), x$ID)]
-stopifnot(!anyNA(names(CP_train)), !anyNA(names(CPredict)),
-          setequal(c(names(CP_train), names(CPredict)), x$tool_id[x$keep]))
-# Kolejnosc rekordow w fizycznym pliku rowniez zapisujemy w legendzie.
-# pos = NC, neg = PC w etapie CP; bez ponownego losowania.
-train_role <- x$role[match(names(CP_train), x$tool_id)]
-stopifnot(all(train_role %in% c("pos","neg")))
-CP_train_NC <- CP_train[train_role=="pos"]
-CP_train_PC <- CP_train[train_role=="neg"]
-stopifnot(length(CP_train_NC)>0L,length(CP_train_PC)>0L)
-exports <- list("CP_train_NC.fa.gz"=CP_train_NC,
-                "CP_train_PC.fa.gz"=CP_train_PC,"2CPredict.fa.gz"=CPredict)
+# EKSPORT ELASTYCZNY: kohorta + rola --------------------------------------------
+# Podzial jest juz ustalony. Eksport nie losuje ani nie zmienia etykiet.
+# Nazwy atomow sa stabilne: pos = NC (ML w A1/A2: lnc), neg = PC
+# (ML w A2: PC + nc_other). Identyczna nazwa docelowa laczy atomy.
+expected_groups <- as.vector(rbind(paste0(c("CP_train","CP_test","ML_train","ML_test"),"_neg"),
+                                   paste0(c("CP_train","CP_test","ML_train","ML_test"),"_pos")))
+if ("EX_predict" %in% names(sets)) expected_groups <- c(expected_groups,"EX_predict_unknown")
+stopifnot(!anyDuplicated(names(export_map)), setequal(names(export_map), expected_groups),
+          !anyNA(export_map), all(grepl("^[A-Za-z0-9][A-Za-z0-9_.-]*[.]fa[.]gz$", export_map)),
+          !anyDuplicated(tolower(unique(export_map))), all(nchar(export_map)<=200L),
+          !any(grepl("^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])[.]",export_map,ignore.case=TRUE)))
+# Zachowujemy kolejnosc grup z mapy; kazda sekwencja ma dokladnie jeden plik.
+x$export_group <- NA_character_
+x$export_group[x$keep] <- paste(x$final_cohort[x$keep], x$role[x$keep], sep="_")
+stopifnot(all(x$export_group[x$keep] %in% names(export_map)))
+all_sequences <- do.call(c, unname(sets))
+stopifnot(!anyDuplicated(names(all_sequences)), setequal(names(all_sequences),x$ID[x$keep]))
+ix_all <- match(names(all_sequences), x$ID)
+stopifnot(!anyNA(ix_all))
+names(all_sequences) <- x$tool_id[ix_all]
+stopifnot(!anyNA(names(all_sequences)), !anyDuplicated(names(all_sequences)))
+atom <- x$export_group[ix_all]
+exports <- list()
+for (g in names(export_map)) {
+  q <- all_sequences[atom == g]
+  # EX bez rekordow nie tworzy dodatkowego pliku. Puste atomy REF sa bledem.
+  if (!length(q)) {
+    if (g == "EX_predict_unknown") next
+    stop("Pusta grupa: ",g)
+  }
+  fn <- unname(export_map[g])
+  exports[[fn]] <- if (is.null(exports[[fn]])) q else c(exports[[fn]],q)
+}
 export_ids <- unlist(lapply(exports,names),use.names=FALSE)
 stopifnot(!anyDuplicated(export_ids),setequal(export_ids,x$tool_id[x$keep]))
 x$output_file <- NA_character_
@@ -261,6 +287,16 @@ for (fn in names(exports)) {
   stopifnot(!anyNA(ix))
   x$output_file[ix] <- fn
   x$fasta_order[ix] <- seq_along(ix)
+}
+export_counts <- data.frame(output_file=names(exports), n=as.integer(lengths(exports)))
+stopifnot(sum(export_counts$n)==sum(x$keep))
+# Polaczenie train z test/inference w jednym pliku nie zmienia kohort,
+# ale taki plik NIE jest gotowym niezaleznym zbiorem treningowym/testowym.
+for (fn in names(exports)) {
+  co <- unique(x$final_cohort[x$output_file %in% fn])
+  if (length(co)>1L && any(co %in% c("CP_train","ML_train")))
+    warning("Plik ",fn," laczy kohorty: ",paste(co,collapse=", "),
+            ". Przed treningiem/testem wybierz odpowiednie ID z legendy.",call.=FALSE)
 }
 
 # Audyt genow: nie jest to podzial grupowany genami, jak w V4.1.
@@ -275,7 +311,7 @@ print(counts, row.names=FALSE)
 print(gene_overlap, row.names=FALSE)
 print(table(x$final_status, useNA="ifany"))
 
-# Najwazniejsze pliki: trzy FASTA + dataset_legend.tsv.
+# Najwazniejsze pliki: FASTA wedlug export_map + dataset_legend.tsv.
 for (fn in names(exports)) write_fasta(exports[[fn]],file.path(out_dir,fn))
 write_tsv(x, file.path(out_dir, "dataset_legend.tsv"))
 # Male raporty i proweniencja, NIE dodatkowe kohorty FASTA.
@@ -294,22 +330,25 @@ config <- list(workflow="v4.1_split_only", organism=organism, assembly=assembly,
                lncrna_biotypes=lncrna_biotypes, all_ncrna_biotypes=all_ncrna_biotypes)
 config$workflow_variant <- workflow_variant
 config$cohort_fasta_files <- names(exports)
+config$export_map <- export_map
+config$assembly_accession <- assembly_accession
+write_tsv(export_counts,file.path(out_dir,"export_counts.tsv"))
 config$genome_engine <- genome_engine
 config["genome_fasta"] <- list(genome_fasta)
 config$calc_kmers <- calc_kmers
 dput(config, file=file.path(out_dir, "run_config.R"))
 capture.output(sessionInfo(), file=file.path(out_dir, "sessionInfo.txt"))
-cat("CP_train (NC + PC):", length(CP_train), "| 2CPredict:", length(CPredict), "| wiersze legendy:", nrow(x), "\n")
+print(export_counts,row.names=FALSE)
 cat("Czas od importu do eksportu (s):", round(proc.time()[["elapsed"]]-t0, 2), "\n")
 
 
 # 08. PRZYKLADY DALSZEJ PRACY (nie wykonuja sie automatycznie) -------------------
-# CP_train_PC i CP_train_NC zapisano automatycznie; nie losuj ponownie.
+# Pliki sa zapisane wedlug export_map; nie losuj ponownie.
 # Uwaga: pos/neg to konwencja CodPod. Narzedzie CP moze uznawac PC za positive.
 # Jezeli korzystasz z gotowego modelu CP, plik CP_train nie musi sluzyc do
 # treningu. Nie przenos go automatycznie do testu; zachowaj ustalony protokol.
 # Po predykcji (przyklad gdy tab_cp ma kolumny tool_id i cp_score):
-# stopifnot(!anyDuplicated(tab_cp$tool_id), setequal(tab_cp$tool_id, names(CPredict)))
+# stopifnot(!anyDuplicated(tab_cp$tool_id), all(tab_cp$tool_id %in% x$tool_id[x$keep]))
 # x$cp_score <- tab_cp$cp_score[match(x$tool_id, tab_cp$tool_id)]
 # ML_train <- x[x$final_cohort %in% "ML_train", ]
 # ML_test  <- x[x$final_cohort %in% "ML_test", ]
@@ -322,6 +361,7 @@ cat("Czas od importu do eksportu (s):", round(proc.time()[["elapsed"]]-t0, 2), "
 # View otwiera tabele w sesji interaktywnej RStudio. W Rscript pozostaje print.
 if (interactive()) {
   View(counts)
+  View(export_counts)
   View(validation)
   View(gene_overlap)
   View(coverage)
@@ -367,6 +407,7 @@ plot_cohorts <- function() {
 png(file.path(out_dir, "cohort_composition.png"), width = 1400, height = 850, res = 140)
 tryCatch(plot_cohorts(), finally = dev.off())
 if (interactive()) plot_cohorts()
-cat("\nCP_train_NC:",length(CP_train_NC),"| CP_train_PC:",length(CP_train_PC),"\n")
+cat("\n===== PLIKI FASTA =====\n")
+print(export_counts,row.names=FALSE)
 cat("\n===== KONTROLA ZAKONCZONA =====\n")
 cat("Raporty i wykres: ", normalizePath(out_dir), "\n")
